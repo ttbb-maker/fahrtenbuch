@@ -197,23 +197,40 @@ document.getElementById('datum').value = new Date().toISOString().split('T')[0];
 var _now0 = new Date();
 document.getElementById('monatSelect').value = _now0.getFullYear() + '-' + String(_now0.getMonth()+1).padStart(2,'0');
 
+var syncLaeuft = false;
+
+function istPending() { return localStorage.getItem('fahrten_pending') === '1'; }
+function setPending(v) { if (v) localStorage.setItem('fahrten_pending','1'); else localStorage.removeItem('fahrten_pending'); }
+
+async function apiFetch(opts, ms) {
+  var controller = new AbortController();
+  var timer = setTimeout(function(){controller.abort();}, ms || 20000);
+  opts = opts || {};
+  opts.signal = controller.signal;
+  opts.cache = 'no-store';
+  try { return await fetch(API_URL, opts); }
+  finally { clearTimeout(timer); }
+}
+
 async function loadFahrten() {
   var local = JSON.parse(localStorage.getItem('fahrten') || '[]');
-  var controller = new AbortController();
-  var timer = setTimeout(function(){controller.abort();}, 5000);
+  // Ungesendete Aenderungen? Dann zuerst nachsenden statt vom Server zu ueberschreiben
+  if (istPending()) {
+    fahrten = local;
+    render();
+    await save();
+    return;
+  }
+  if (syncLaeuft) return;
   try {
-    var r = await fetch(API_URL, {headers:{'X-API-Key':API_KEY}, signal:controller.signal});
-    clearTimeout(timer);
-    if (r.ok) {
-      var remote = await r.json();
-      fahrten = remote.length > 0 ? remote : local;
-      setSyncDot(true);
-    } else {
-      fahrten = local;
-      setSyncDot(false);
-    }
+    var r = await apiFetch({headers:{'X-API-Key':API_KEY}}, 20000);
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    var remote = await r.json();
+    if (!Array.isArray(remote)) throw new Error('Ungueltige Antwort');
+    fahrten = remote.length > 0 ? remote : local;
+    localStorage.setItem('fahrten', JSON.stringify(fahrten));
+    setSyncDot(true);
   } catch(e) {
-    clearTimeout(timer);
     fahrten = local;
     setSyncDot(false);
     if (local.length === 0) showToast('Offline \u2013 keine lokalen Daten');
@@ -223,20 +240,36 @@ async function loadFahrten() {
 
 async function save() {
   localStorage.setItem('fahrten', JSON.stringify(fahrten));
+  setPending(true);
+  if (syncLaeuft) return false;
+  syncLaeuft = true;
+  var ok = false;
   try {
-    var r = await fetch(API_URL, {method:'POST', headers:{'X-API-Key':API_KEY,'Content-Type':'application/json'}, body:JSON.stringify(fahrten)});
-    setSyncDot(r.ok);
-    return r.ok;
-  } catch(e) {
-    setSyncDot(false);
-    return false;
+    // bis zu 2 Versuche, falls die NAS erst aufwachen muss
+    for (var versuch = 1; versuch <= 2 && !ok; versuch++) {
+      try {
+        var r = await apiFetch({method:'POST', headers:{'X-API-Key':API_KEY,'Content-Type':'application/json'}, body:JSON.stringify(fahrten)}, 20000);
+        ok = r.ok;
+      } catch(e) { ok = false; }
+    }
+  } finally {
+    syncLaeuft = false;
   }
+  if (ok) {
+    // Falls waehrend des Sendens weiter geaendert wurde: Stand stimmt noch?
+    if (localStorage.getItem('fahrten') === JSON.stringify(fahrten)) setPending(false);
+    else return save();
+  } else {
+    showToast('Nur lokal gespeichert \u2013 wird automatisch nachgesendet');
+  }
+  setSyncDot(ok);
+  return ok;
 }
 
 function setSyncDot(ok) {
   var d = document.getElementById('syncDot');
   d.className = 'sync-dot ' + (ok ? 'ok' : 'err');
-  d.title = ok ? 'Synology: gespeichert' : 'Nur lokal gespeichert';
+  d.title = ok ? 'Synology: gespeichert' : 'Nur lokal gespeichert \u2013 wird nachgesendet';
 }
 
 async function berechneKm() {
@@ -537,8 +570,10 @@ function showToast(msg) {
 loadFahrten();
 
 document.addEventListener('visibilitychange', function() {
-  if (document.visibilityState === 'visible') loadFahrten();
+  if (document.visibilityState === 'visible' && !syncLaeuft) loadFahrten();
 });
+window.addEventListener('online', function(){ if (istPending()) save(); });
+setInterval(function(){ if (istPending() && !syncLaeuft && navigator.onLine) save(); }, 60000);
 </script>
 </body>
 </html>

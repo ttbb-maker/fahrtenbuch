@@ -28,8 +28,14 @@ $action = $_GET['action'] ?? '';
 
 // GET: alle Fahrten zurückgeben
 if ($_SERVER['REQUEST_METHOD'] === 'GET') {
+    header('Cache-Control: no-store');
     if (!file_exists(DATA_FILE)) { echo json_encode([]); exit; }
-    echo file_get_contents(DATA_FILE);
+    $fp = fopen(DATA_FILE, 'r');
+    flock($fp, LOCK_SH);
+    $inhalt = stream_get_contents($fp);
+    flock($fp, LOCK_UN);
+    fclose($fp);
+    echo ($inhalt === '' || $inhalt === false) ? '[]' : $inhalt;
     exit;
 }
 
@@ -175,7 +181,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         echo json_encode(['error' => 'Invalid JSON']);
         exit;
     }
-    $result = file_put_contents(DATA_FILE, json_encode($data));
+    // Schutz: leere Liste darf keine vorhandenen Daten ueberschreiben
+    if (count($data) === 0 && file_exists(DATA_FILE) && filesize(DATA_FILE) > 5) {
+        http_response_code(409);
+        echo json_encode(['error' => 'Leere Liste abgelehnt']);
+        exit;
+    }
+    // Backup des letzten Stands
+    if (file_exists(DATA_FILE)) @copy(DATA_FILE, __DIR__ . '/fahrten.bak.json');
+    // Atomar schreiben: erst Temp-Datei, dann umbenennen
+    $tmp = DATA_FILE . '.tmp';
+    $result = file_put_contents($tmp, json_encode($data, JSON_UNESCAPED_UNICODE), LOCK_EX);
+    if ($result !== false) $result = rename($tmp, DATA_FILE);
     if ($result === false) {
         http_response_code(500);
         echo json_encode(['error' => 'Datei konnte nicht gespeichert werden']);
